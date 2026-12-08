@@ -8,9 +8,12 @@ Pipeline
   2. Greedy sensor ranking: normalized ANOVA F-score
      - alpha x mean |Spearman rho| to the sensors already selected
   3. For N = 2..18 top-ranked sensors: standardize, PCA, compute metrics
-  4. Synthetic controls: first two ranked sensors kept, sensors 3..18 replaced by
+  4. All-subsets reference: the same metrics for every possible subset of N sensors
+     (18CN subsets per N; median, interquartile range and central 95% range)
+  5. Synthetic controls: two randomly selected real sensors kept in each realization,
+     the remaining sensors replaced by
      - noise sensors     : random product-level values unrelated to class
-     - redundant sensors : copies of the first two sensors
+     - redundant sensors : copies of the two retained sensors
      both with replicate noise matched to the measured data
      (median and interquartile range of N_CONTROL realizations)
 
@@ -29,6 +32,7 @@ Usage
 """
 
 import argparse
+import itertools
 import logging
 import os
 
@@ -38,6 +42,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.lines as mlines
+import matplotlib.patches as mpatches
 
 from scipy.spatial import ConvexHull
 from scipy.spatial.distance import pdist
@@ -62,7 +67,8 @@ SEED = 20261029
 LABELS = ["Perfume", "Wine", "Coffee", "Softener"]
 LABEL_COLORS = {"Perfume": "#d62728", "Wine": "#1f77b4", "Coffee": "#2ca02c", "Softener": "#9467bd"}
 HULL_CMAPS = {"Perfume": plt.cm.Reds, "Wine": plt.cm.Blues, "Coffee": plt.cm.Greens, "Softener": plt.cm.Purples}
-C_REAL, C_RED, C_NOISE = "#111111", "#d95f02", "#9a9a9a"
+C_REAL, C_RED, C_NOISE = "#111111", "#9a9a9a", "#9a9a9a"
+C_ALL = "#2166ac"                   # all-subsets reference
 
 
 # =========================================
@@ -146,19 +152,57 @@ def metrics(X, y):
 
 
 # =========================================
-# 4. Synthetic controls
+# 4. All-subsets reference
 # =========================================
-def synthetic_controls(X_rep, y, order, rng):
-    """First two ranked sensors are real; sensors 3..18 are synthetic."""
+def all_subsets(X, y):
+    """full_norm_ratio and erank for every subset of N sensors (N = 2..18).
+
+    Squared Euclidean distances are additive over sensors, so per-sensor squared
+    differences are precomputed once; per-column standardization of a subset equals
+    the corresponding columns of the fully standardized matrix. Results are
+    identical to metrics(X[:, subset], y).
+    """
+    Z = StandardScaler().fit_transform(X)
+    cent = class_centroids(Z, y)
+    D_cent = np.array([(cent[a] - cent[b]) ** 2
+                       for a, b in itertools.combinations(range(len(LABELS)), 2)])
+    D_within = np.vstack([(Z[i] - Z[j]) ** 2
+                          for lab in LABELS
+                          for i, j in itertools.combinations(np.where(y == lab)[0], 2)])
+    C = np.cov(Z, rowvar=False)
+
+    rows = []
+    for k in SUBSET_SIZES:
+        vals = []
+        for comb in itertools.combinations(range(X.shape[1]), k):
+            c = list(comb)
+            ratio = np.sqrt(D_cent[:, c].sum(axis=1)).mean() / np.sqrt(D_within[:, c].sum(axis=1)).mean()
+            lam = np.clip(np.linalg.eigvalsh(C[np.ix_(c, c)]), 0, None)
+            p = lam[lam > 0] / lam.sum()
+            vals.append((ratio, np.exp(-(p * np.log(p)).sum())))
+        vals = np.array(vals)
+        row = {"n_sensors": k, "n_subsets": len(vals)}
+        for j, key in enumerate(["full_norm_ratio", "erank"]):
+            for q in [2.5, 25, 50, 75, 97.5]:
+                row[f"{key}_q{q:g}"] = np.percentile(vals[:, j], q)
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+# =========================================
+# 5. Synthetic controls
+# =========================================
+def synthetic_controls(X_rep, y, rng):
+    """In each realization two randomly selected real sensors are kept;
+    the remaining 16 sensors are synthetic."""
     X_mean = X_rep.mean(axis=1)
     prod_sd = X_mean.std(axis=0, ddof=1)
     rep_sd = np.sqrt(X_rep.var(axis=1, ddof=1).mean(axis=0))
     tau = float(np.median(rep_sd / prod_sd))           # replicate noise / between-product SD
     rep_std = (X_rep - X_mean.mean(axis=0)) / prod_sd  # standardized replicate data
-    base = order[:2]
     n_prod = len(y)
 
-    def synth(kind):
+    def synth(kind, base):
         if kind == "noise":
             r = rng.normal(size=(n_prod, 1)) + rng.normal(scale=tau, size=(n_prod, N_REP))
         else:
@@ -168,14 +212,15 @@ def synthetic_controls(X_rep, y, order, rng):
     rows = []
     for kind in ["noise", "redundant"]:
         for b in range(N_CONTROL):
-            Xc = np.column_stack([X_mean[:, base]] + [synth(kind) for _ in range(N_SENSORS - 2)])
+            base = rng.choice(N_SENSORS, size=2, replace=False)
+            Xc = np.column_stack([X_mean[:, base]] + [synth(kind, base) for _ in range(N_SENSORS - 2)])
             for k in SUBSET_SIZES:
                 rows.append({"control": kind, "rep": b, "n_sensors": k, **metrics(Xc[:, :k], y)})
     return pd.DataFrame(rows), tau
 
 
 # =========================================
-# 5. Plots
+# 6. Plots
 # =========================================
 def save(fig, outdir, name):
     fig.savefig(os.path.join(outdir, f"{name}.png"), dpi=300, bbox_inches="tight")
@@ -215,7 +260,7 @@ def score_plot(X, y, k, normalize, outdir):
 
 
 def trend_style(ax, ylabel):
-    ax.set_xlabel("Number of sensors", fontsize=18)
+    ax.set_xlabel(r"Number of sensors ($N$)", fontsize=18)
     ax.set_ylabel(ylabel, fontsize=18)
     ax.set_xticks([2, 6, 10, 14, 18])
     ax.set_xlim(1.5, 18.5)
@@ -224,21 +269,30 @@ def trend_style(ax, ylabel):
         s.set_linewidth(1.2)
 
 
-def control_plot(real, ctrl, key, control, ylabel, ylim, yticks, outdir, name, unity=False):
-    """Measured curve vs one synthetic control (median + IQR band)."""
+def control_plot(real, subs, ctrl, key, control, ylabel, ylim, yticks, outdir, name, unity=False):
+    """Ranked-order curve vs all-subsets reference (median, IQR, 95% range)
+    and one synthetic control (median + IQR band)."""
     color, label = {"noise": (C_NOISE, "Noise control"),
                     "redundant": (C_RED, "Redundant control")}[control]
     q = ctrl[ctrl.control == control].groupby("n_sensors")[key].quantile([0.25, 0.5, 0.75]).unstack()
+    n = subs.n_sensors
     fig, ax = plt.subplots(figsize=(5, 3.6))
-    ax.fill_between(q.index, q[0.25], q[0.75], color=color, alpha=0.2, lw=0)
-    ax.plot(q.index, q[0.5], color=color, lw=1.6, label=label)
-    ax.plot(real.n_sensors, real[key], "o-", color=C_REAL, ms=5, lw=1.6, label="Measured")
+    ax.fill_between(n, subs[f"{key}_q2.5"], subs[f"{key}_q97.5"], color=C_ALL, alpha=0.12, lw=0)
+    ax.fill_between(n, subs[f"{key}_q25"], subs[f"{key}_q75"], color=C_ALL, alpha=0.35, lw=0)
+    ax.plot(n, subs[f"{key}_q50"], color=C_ALL, lw=1.6)
+    ax.fill_between(q.index, q[0.25], q[0.75], color=color, alpha=0.25, lw=0)
+    ax.plot(q.index, q[0.5], color=color, lw=1.6)
+    ax.plot(real.n_sensors, real[key], "o-", color=C_REAL, ms=5, lw=1.6)
     if unity:
         ax.axhline(1, color="#777", lw=1, ls=":")
     trend_style(ax, ylabel)
     ax.set_ylim(*ylim); ax.set_yticks(yticks)
-    h, l = ax.get_legend_handles_labels()
-    ax.legend(h[::-1], l[::-1], loc="upper right", borderaxespad=0, fontsize=13, fancybox=False,
+    handles = [mlines.Line2D([], [], color=C_REAL, marker="o", ms=5, lw=1.6, label="Ranked order"),
+               mlines.Line2D([], [], color=C_ALL, lw=1.6, label="All subsets, median"),
+               mpatches.Patch(color=C_ALL, alpha=0.35, lw=0, label="All subsets, interquartile range"),
+               mpatches.Patch(color=C_ALL, alpha=0.12, lw=0, label="All subsets, 95% range"),
+               mlines.Line2D([], [], color=color, lw=1.6, label=label)]
+    ax.legend(handles=handles, loc="upper right", borderaxespad=0, fontsize=11, fancybox=False,
               edgecolor="k", handletextpad=0.3, labelspacing=0.3, borderpad=0.35)
     save(fig, outdir, name)
 
@@ -276,14 +330,18 @@ def main():
     ax.set_ylim(0, 6)
     save(fig, args.outdir, "centroid_distance_PC1-PC2")
 
-    ctrl, tau = synthetic_controls(X_rep, y, order, np.random.default_rng(SEED))
+    print("Computing all sensor subsets ...")
+    subs = all_subsets(X, y)
+    subs.to_csv(os.path.join(args.outdir, "all_subsets_metrics_quantiles.csv"), index=False)
+
+    ctrl, tau = synthetic_controls(X_rep, y, np.random.default_rng(SEED))
     print(f"Replicate noise / between-product SD (tau) = {tau:.3f}")
     ctrl.to_csv(os.path.join(args.outdir, "control_metrics_all_reps.csv"), index=False)
 
-    control_plot(real, ctrl, "full_norm_ratio", "noise", "Normalized centroid /\nwithin-class distance",
-                 (0, 2.5), [0, 0.5, 1, 1.5, 2, 2.5], args.outdir, "normalized_distance", unity=True)
-    control_plot(real, ctrl, "erank", "redundant", "Effective rank",
-                 (1, 2.5), [1, 1.5, 2, 2.5], args.outdir, "effective_rank")
+    control_plot(real, subs, ctrl, "full_norm_ratio", "noise", "Normalized centroid /\nwithin-class distance",
+                 (0.5, 3.5), [1, 2, 3], args.outdir, "normalized_distance", unity=True)
+    control_plot(real, subs, ctrl, "erank", "redundant", "Effective rank",
+                 (1, 3.5), [1, 1.5, 2, 2.5, 3, 3.5], args.outdir, "effective_rank")
 
     print("\nDone. Results saved to:", args.outdir)
 
