@@ -6,9 +6,9 @@ This repository contains the data-analysis code used in:
 >
 > Minyeong Yoon, Sihyung Lee, Jeonghyeon Cho, Seon Min Park, Seungju Lee, Sang Uck Lee, Soo-Yeon Cho
 >
-> Journal: *In Revision*
+> Journal: Advanced Materials
 >
-> DOI: *In Revision*
+> DOI: 10.1002/adma.75997
 
 The scripts reproduce the response-pattern analysis (single-molecule gas discrimination) and the odor-classification analysis (complex, multi-component mixtures) reported in the manuscript.
 
