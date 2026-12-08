@@ -8,7 +8,7 @@ This repository contains the data-analysis code used in:
 >
 > Journal: Advanced Materials
 >
-> DOI: 10.1002/adma.75997
+> DOI: [10.1002/adma.75997](https://doi.org/10.1002/adma.75997)
 
 The scripts reproduce the response-pattern analysis (single-molecule gas discrimination) and the odor-classification analysis (complex, multi-component mixtures) reported in the manuscript.
 
